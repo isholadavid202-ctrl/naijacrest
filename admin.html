@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>NaijaCrest Editor</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="mast"><h1>NaijaCrest</h1><div>Editor page</div></header>
+<main class="story">
+
+<h2>1. Sign in</h2>
+<label for="owner">GitHub username</label><input id="owner" autocapitalize="off">
+<label for="repo">Repository name</label><input id="repo" autocapitalize="off">
+<label for="token">GitHub token (keep it secret)</label><input id="token" type="password" autocomplete="off">
+<label><input type="checkbox" id="remember" style="width:auto"> Remember the token on this phone (only on your own phone)</label>
+<p class="row"><button class="primary" id="load">Open my stories</button><button id="forget">Forget token</button></p>
+<p id="status" role="status"><b></b></p>
+
+<div id="editor" hidden>
+<h2 id="heading">2. Write a story</h2>
+<label for="title">Headline</label><input id="title">
+<label for="category">Category</label>
+<select id="category"><option>News</option><option>Politics</option><option>Business</option><option>Sports</option><option>Entertainment</option><option>Tech</option></select>
+<label for="author">Author</label><input id="author">
+<label for="summary">Short summary</label><textarea id="summary" rows="2"></textarea>
+<label for="body">Full story</label><textarea id="body" rows="12"></textarea>
+<label for="sources">Sources</label><textarea id="sources" rows="2"></textarea>
+<label for="photo">Photo (only one you have the right to use)</label><input id="photo" type="file" accept="image/*">
+<label><input type="checkbox" id="sponsored" style="width:auto"> This is paid (sponsored) content</label>
+<p class="row"><button class="primary" id="publish">Publish</button><button id="clear">New story</button></p>
+<h2>Your stories</h2>
+<div id="stories"></div>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const FIELDS = ["title", "category", "author", "summary", "body", "sources"];
+let stories = [], editing = null, busy = false;
+
+const host = location.hostname;
+if (host.endsWith(".github.io")) {
+  $("owner").value = host.split(".")[0];
+  const parts = location.pathname.split("/").filter(Boolean);
+  $("repo").value = parts.length > 1 ? parts[0] : host;
+}
+try { const t = localStorage.getItem("nc-token"); if (t) { $("token").value = t; $("remember").checked = true; } } catch (e) {}
+
+const say = t => { $("status").firstChild.textContent = t; $("status").scrollIntoView({block: "nearest"}); };
+const toBase64 = text => { let s = ""; new TextEncoder().encode(text).forEach(b => s += String.fromCharCode(b)); return btoa(s); };
+const fromBase64 = b => new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\s/g, "")), c => c.charCodeAt(0)));
+
+async function api(path, options = {}) {
+  const url = `https://api.github.com/repos/${encodeURIComponent($("owner").value.trim())}/${encodeURIComponent($("repo").value.trim())}/contents/${path}`;
+  const r = await fetch(url, {...options, cache: "no-store", headers: {Authorization: "Bearer " + $("token").value.trim(), Accept: "application/vnd.github+json"}});
+  if (!r.ok) {
+    const why = {401: "The token is wrong or has expired.", 403: "The token is not allowed to do this. It needs Contents: Read and write.", 404: "Not found. Check the username, repository name and token access.", 409: "The file changed just now. Please try again."};
+    throw new Error(why[r.status] || "GitHub error " + r.status);
+  }
+  return r.json();
+}
+
+async function readStories() {
+  const file = await api("articles.js");
+  if (!file.content) throw new Error("articles.js is too large for this page.");
+  // Runs your own articles.js to get the list of stories.
+  return {sha: file.sha, list: new Function(fromBase64(file.content) + "\nreturn ARTICLES;")()};
+}
+
+async function saveStories(change, message) {
+  const {sha, list} = await readStories();
+  const next = change(list);
+  const text = "// Stories, newest first. You can edit them on admin.html.\nconst ARTICLES = " + JSON.stringify(next, null, 2) + ";\n";
+  await api("articles.js", {method: "PUT", body: JSON.stringify({message, sha, content: toBase64(text)})});
+  stories = next;
+  show();
+}
+
+async function uploadPhoto(file) {
+  const img = await createImageBitmap(file);
+  const scale = Math.min(1, 1200 / Math.max(img.width, img.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(img.width * scale);
+  c.height = Math.round(img.height * scale);
+  c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+  const path = `images/photo-${Date.now()}.jpg`;
+  await api(path, {method: "PUT", body: JSON.stringify({message: "Add photo", content: c.toDataURL("image/jpeg", 0.82).split(",")[1]})});
+  return path;
+}
+
+async function run(job) {
+  if (busy) return;
+  busy = true;
+  try { await job(); } catch (e) { say("Problem: " + e.message); }
+  busy = false;
+}
+
+function reset() {
+  editing = null;
+  FIELDS.forEach(f => $(f).value = f === "category" ? "News" : "");
+  $("photo").value = "";
+  $("sponsored").checked = false;
+  $("heading").textContent = "2. Write a story";
+  $("publish").textContent = "Publish";
+}
+
+function show() {
+  $("stories").replaceChildren(...stories.map(a => {
+    const card = document.createElement("div"), name = document.createElement("p");
+    const edit = document.createElement("button"), del = document.createElement("button");
+    card.className = "card";
+    name.textContent = a.title;
+    edit.textContent = "Edit";
+    del.textContent = "Delete";
+    edit.onclick = () => {
+      editing = a.id;
+      FIELDS.forEach(f => $(f).value = a[f] || "");
+      $("photo").value = "";
+      $("sponsored").checked = !!a.sponsored;
+      $("heading").textContent = "2. Edit story";
+      $("publish").textContent = "Save changes";
+      $("heading").scrollIntoView();
+    };
+    let sure = false;
+    del.onclick = () => {
+      if (!sure) { sure = true; del.textContent = "Tap again to delete"; return; }
+      run(async () => {
+        say("Deleting...");
+        await saveStories(list => list.filter(x => x.id !== a.id), "Delete story");
+        if (editing === a.id) reset();
+        say("Deleted. The website updates in a few minutes.");
+      });
+    };
+    card.append(name, edit, " ", del);
+    return card;
+  }));
+}
+
+$("load").onclick = () => run(async () => {
+  say("Opening...");
+  stories = (await readStories()).list;
+  try {
+    if ($("remember").checked) localStorage.setItem("nc-token", $("token").value.trim());
+    else localStorage.removeItem("nc-token");
+  } catch (e) {}
+  $("editor").hidden = false;
+  show();
+  say("Ready. Write your story below.");
+});
+
+$("forget").onclick = () => {
+  try { localStorage.removeItem("nc-token"); } catch (e) {}
+  $("token").value = "";
+  $("remember").checked = false;
+  $("editor").hidden = true;
+  say("Token removed from this phone.");
+};
+
+$("clear").onclick = reset;
+
+$("publish").onclick = () => run(async () => {
+  const story = {};
+  for (const f of FIELDS) {
+    story[f] = $(f).value.trim();
+    if (!story[f]) return say("Please fill in every box, including sources.");
+  }
+  story.sponsored = $("sponsored").checked;
+  const old = stories.find(x => x.id === editing);
+  const id = old ? old.id : "story-" + Date.now();
+  story.id = id;
+  story.date = old ? old.date : new Date().toLocaleDateString("en-CA");
+  story.image = old ? old.image : "";
+  const file = $("photo").files[0];
+  if (file) { say("Uploading photo..."); story.image = await uploadPhoto(file); }
+  say("Publishing...");
+  await saveStories(list => old ? list.map(x => x.id === id ? story : x) : [story, ...list], old ? "Update story" : "Add story");
+  reset();
+  say("Done! Your website updates in a few minutes.");
+});
+</script>
+</body>
+</html>
